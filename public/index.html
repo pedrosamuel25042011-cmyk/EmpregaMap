@@ -1,0 +1,187 @@
+<!DOCTYPE html>
+<html lang="pt-BR" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>EmpregaMap — Transparência Salarial &amp; Deslocamento</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
+  <link rel="stylesheet" href="/css/styles.css" />
+  <script src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Single-Row Sleek Topbar -->
+    <header class="topbar">
+      <div class="topbar-main">
+        <a href="#" class="brand" id="brandHomeBtn" title="Centralizar na minha localização">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+              <circle cx="12" cy="10" r="3"></circle>
+            </svg>
+          </span>
+          <span class="brand-name">EmpregaMap</span>
+        </a>
+
+        <!-- Base Address / CEP + GPS -->
+        <div class="location-bar">
+          <div class="cep-input-wrap">
+            <svg class="icon-sm muted" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+            <input
+              type="text"
+              id="baseAddressInput"
+              class="cep-input tabular-nums"
+              placeholder="Endereço base ou CEP (ex: 64049-510)"
+              aria-label="Endereço Base ou CEP"
+            />
+            <button type="button" id="applyBaseCepBtn" class="btn-inline">Ir</button>
+          </div>
+          <button type="button" id="useGpsBtn" class="btn btn-secondary btn-sm" title="Usar GPS Atual">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1"><circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3"/><circle cx="12" cy="12" r="8"/></svg>
+            <span class="hide-lg">GPS</span>
+          </button>
+        </div>
+
+        <!-- Clean Controls -->
+        <div class="topbar-actions">
+          <div class="segmented-control" role="group" aria-label="Status de vagas">
+            <button type="button" class="seg-btn active" data-status="open">Vagas Abertas</button>
+            <button type="button" class="seg-btn" data-status="all">Todas</button>
+          </div>
+
+          <div class="filter-popover-wrap">
+            <button type="button" id="toggleFiltersBtn" class="btn btn-secondary btn-sm">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+              <span>Filtros</span>
+              <span id="activeFiltersBadge" class="badge-count tabular-nums hidden">0</span>
+            </button>
+
+            <div id="filterPopover" class="filter-popover hidden" role="region" aria-label="Filtros avançados">
+              <div class="popover-section">
+                <span class="popover-title">Escala de Trabalho</span>
+                <div class="popover-chips">
+                  <button type="button" class="chip-filter" data-schedule="5x2">5x2</button>
+                  <button type="button" class="chip-filter" data-schedule="6x1">6x1</button>
+                  <button type="button" class="chip-filter" data-schedule="12x36">12x36</button>
+                </div>
+              </div>
+              <div class="popover-section">
+                <span class="popover-title">Benefícios Obrigatórios</span>
+                <div class="popover-chips">
+                  <button type="button" class="chip-filter" data-benefit="va">Vale-Alimentação</button>
+                  <button type="button" class="chip-filter" data-benefit="healthPlan">Plano de Saúde</button>
+                  <button type="button" class="chip-filter" data-benefit="vt">Vale-Transporte</button>
+                  <button type="button" class="chip-filter" data-benefit="homeOffice">Home Office</button>
+                </div>
+              </div>
+              <div class="popover-footer">
+                <button type="button" id="clearFiltersBtn" class="link-inline muted">Limpar filtros</button>
+                <button type="button" id="openNewCompanyBtn" class="link-inline">+ Cadastrar Empresa</button>
+              </div>
+            </div>
+          </div>
+
+          <button type="button" id="openAiCompareBtn" class="btn btn-outline-accent btn-sm">
+            <span>Comparador IA</span>
+            <span id="compareCountBadge" class="badge-count tabular-nums">0/3</span>
+          </button>
+
+          <button type="button" id="openAlertsBtn" class="btn-icon" title="Alertas de Proximidade" aria-label="Alertas de Proximidade">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>
+            <span id="alertsCountBadge" class="dot-badge hidden"></span>
+          </button>
+
+          <div id="authHeaderArea" class="auth-area">
+            <button type="button" id="openAuthBtn" class="btn btn-primary btn-sm">Entrar</button>
+          </div>
+
+          <button type="button" id="themeToggleBtn" class="btn-icon" aria-label="Alternar tema claro e escuro" title="Modo Claro / Escuro">
+            <svg id="sunIcon" class="hidden" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+            <svg id="moonIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Fullscreen Workspace -->
+    <main class="workspace">
+      <!-- Collapsible Left Panel (Bottom Sheet on Mobile) -->
+      <aside id="sidePanel" class="side-panel" aria-label="Lista de empresas ordenadas por proximidade">
+        <div class="mobile-sheet-handle" id="mobileSheetHandle" title="Expandir ou recolher lista">
+          <span class="sheet-bar"></span>
+        </div>
+
+        <div class="panel-header">
+          <div>
+            <h1 class="panel-title">Empresas na Região</h1>
+            <p id="panelSubtitle" class="panel-subtitle tabular-nums">Carregando...</p>
+          </div>
+          <span class="panel-base-tag tabular-nums" id="baseSummaryTag">Teresina/PI</span>
+        </div>
+
+        <div id="companyList" class="company-list"></div>
+
+        <footer class="panel-footer">
+          <span>Ordem por proximidade (sem anúncios)</span>
+          <button type="button" id="panelLgpdBtn" class="link-inline">Privacidade &amp; LGPD</button>
+        </footer>
+      </aside>
+
+      <!-- Sidebar Collapse / Expand Toggle Button -->
+      <button type="button" id="toggleSidebarBtn" class="sidebar-toggle-btn" title="Recolher/Expandir lista" aria-label="Recolher ou expandir lista">
+        <svg id="sidebarChevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m15 18-6-6 6-6"/></svg>
+      </button>
+
+      <!-- Map Area -->
+      <section class="map-stage">
+        <div id="map"></div>
+
+        <!-- Out-of-region expansion notice -->
+        <div id="expansionBanner" class="expansion-banner hidden" role="status">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></svg>
+          <span>Explorando nova região: empresas desta área serão cadastradas em breve.</span>
+        </div>
+
+        <!-- Step 1: Compact Floating Card -->
+        <div id="compactCardContainer" class="compact-card-dock hidden" aria-live="polite"></div>
+
+        <!-- Minimal Map Legend Overlay -->
+        <div class="map-legend-chip">
+          <span class="legend-item"><span class="dot dot-high"></span> Alta R$/h</span>
+          <span class="legend-item"><span class="dot dot-med"></span> Média</span>
+          <span class="legend-item"><span class="dot dot-low"></span> Baixa</span>
+          <span class="legend-sep">•</span>
+          <span class="legend-item"><span class="home-dot"></span> Residência</span>
+        </div>
+      </section>
+    </main>
+
+    <!-- LGPD Cookie Banner -->
+    <div id="cookieBanner" class="cookie-banner hidden" role="dialog" aria-label="Aviso de Cookies e LGPD">
+      <div class="cookie-content">
+        <div>
+          <strong>Privacidade &amp; LGPD (Lei nº 13.709/2018)</strong>
+          <p>Usamos cookies essenciais para sessão segura. Localização GPS e CEP só são tratados com seu consentimento e nunca ficam visíveis às empresas.</p>
+        </div>
+        <div class="cookie-actions">
+          <button type="button" id="cookieEssentialBtn" class="btn btn-secondary btn-sm">Apenas Essenciais</button>
+          <button type="button" id="cookieCustomizeBtn" class="btn btn-ghost btn-sm">Personalizar</button>
+          <button type="button" id="cookieAcceptAllBtn" class="btn btn-primary btn-sm">Aceitar</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Dynamic Modal Root -->
+  <div id="modalRoot" class="modal-backdrop hidden" role="dialog" aria-modal="true"></div>
+
+  <!-- Toast Container -->
+  <div id="toastStack" class="toast-stack" aria-live="polite"></div>
+
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

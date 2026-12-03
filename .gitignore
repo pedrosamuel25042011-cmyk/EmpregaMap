@@ -1,0 +1,7 @@
+.env
+server/.env
+env/
+data/db.json
+tests/out.txt
+tests/err.txt
+server/*.exe
