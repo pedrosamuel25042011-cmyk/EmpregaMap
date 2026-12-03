@@ -126,6 +126,7 @@ namespace EmpregaMap.Server
 
             LoadDotEnv();
             LoadOrSeedDatabase();
+            ThreadPool.QueueUserWorkItem(delegate(object st) { SyncSupabaseOnStartup(); });
 
             _running = true;
             _listenerV4 = new TcpListener(IPAddress.Loopback, port);
@@ -428,6 +429,7 @@ namespace EmpregaMap.Server
 
             if (method == "GET" && path == "/api/geocode/cep") { HandleGeocodeCep(req, res); return; }
             if (method == "GET" && path == "/api/config/public") { HandlePublicConfig(req, res); return; }
+            if (method == "GET" && path == "/api/supabase/status") { HandleSupabaseStatus(req, res); return; }
             if (method == "GET" && path.StartsWith("/api/map/tile/")) { HandleCartoTileProxy(req, res, path); return; }
             if (method == "GET" && path == "/api/ai/status") { HandleAiStatus(req, res); return; }
             if (method == "POST" && path == "/api/ai/compare") { HandleAiCompare(req, res); return; }
@@ -536,6 +538,9 @@ namespace EmpregaMap.Server
                 users.Add(newUser);
                 SaveDatabase();
 
+                Dictionary<string, object> userSnap = CloneDict(newUser);
+                ThreadPool.QueueUserWorkItem(delegate(object st) { SyncUserToSupabase(userSnap); });
+
                 string token = IssueToken(uid, role);
                 SendJson(res, 201, Dict("token", token, "user", SanitizeUser(newUser), "isNewAccount", true));
             }
@@ -615,6 +620,8 @@ namespace EmpregaMap.Server
                     if (string.IsNullOrEmpty(Str(existing, "avatarUrl")) && !string.IsNullOrEmpty(avatar))
                         existing["avatarUrl"] = avatar;
                     SaveDatabase();
+                    Dictionary<string, object> exSnap = CloneDict(existing);
+                    ThreadPool.QueueUserWorkItem(delegate(object st) { SyncUserToSupabase(exSnap); });
                     string token = IssueToken(Str(existing, "id"), Str(existing, "role"));
                     SendJson(res, 200, Dict("token", token, "user", SanitizeUser(existing), "isNewAccount", false));
                     return;
@@ -629,6 +636,9 @@ namespace EmpregaMap.Server
 
                 users.Add(newUser);
                 SaveDatabase();
+
+                Dictionary<string, object> nuSnap = CloneDict(newUser);
+                ThreadPool.QueueUserWorkItem(delegate(object st) { SyncUserToSupabase(nuSnap); });
 
                 string newToken = IssueToken(uid, "candidate");
                 SendJson(res, 201, Dict("token", newToken, "user", SanitizeUser(newUser), "isNewAccount", true));
@@ -765,6 +775,8 @@ namespace EmpregaMap.Server
 
                 u["updatedAt"] = DateTime.UtcNow.ToString("o");
                 SaveDatabase();
+                Dictionary<string, object> uSnap = CloneDict(u);
+                ThreadPool.QueueUserWorkItem(delegate(object st) { SyncUserToSupabase(uSnap); });
                 SendJson(res, 200, Dict("user", SanitizeUser(u)));
             }
         }
@@ -814,13 +826,18 @@ namespace EmpregaMap.Server
             if (authUser == null) { SendJson(res, 401, Dict("error", "Nao autenticado.")); return; }
             string uid = Str(authUser, "id");
 
+            string deletedEmail = Str(authUser, "email");
             lock (_dbLock)
             {
                 ArrayList users = ListProp(_db, "users");
                 for (int i = users.Count - 1; i >= 0; i--)
                 {
                     Dictionary<string, object> u = users[i] as Dictionary<string, object>;
-                    if (u != null && Str(u, "id") == uid) users.RemoveAt(i);
+                    if (u != null && Str(u, "id") == uid)
+                    {
+                        if (string.IsNullOrEmpty(deletedEmail)) deletedEmail = Str(u, "email");
+                        users.RemoveAt(i);
+                    }
                 }
 
                 ArrayList alerts = ListProp(_db, "alerts");
@@ -838,6 +855,7 @@ namespace EmpregaMap.Server
                 }
 
                 SaveDatabase();
+                ThreadPool.QueueUserWorkItem(delegate(object st) { DeleteUserFromSupabase(uid, deletedEmail); });
                 SendJson(res, 200, Dict(
                     "deleted", true,
                     "message", "Todos os seus dados pessoais foram excluidos permanentemente (Art. 18, VI da LGPD)."
@@ -853,6 +871,8 @@ namespace EmpregaMap.Server
             string role = authUser != null ? Str(authUser, "role") : "";
             string uid = authUser != null ? Str(authUser, "id") : "";
             bool includeAll = req.QueryString["includePending"] == "1" && (role == "admin" || role == "company");
+
+            RefreshCompaniesFromSupabaseIfStale();
 
             lock (_dbLock)
             {
@@ -1012,6 +1032,8 @@ namespace EmpregaMap.Server
                 if (body.ContainsKey("openRoles") && body["openRoles"] is ArrayList) comp["openRoles"] = body["openRoles"];
 
                 SaveDatabase();
+                Dictionary<string, object> compSnap = CloneDict(comp);
+                ThreadPool.QueueUserWorkItem(delegate(object st) { SyncCompanyAndJobsToSupabase(compSnap); });
                 SendJson(res, 200, Dict("company", comp));
             }
         }
@@ -1405,6 +1427,11 @@ namespace EmpregaMap.Server
                     comp["moderationStatus"] = decision;
                     comp["moderationLabel"] = decision == "approved" ? "Publicado Oficialmente" : "Reprovado na Moderacao";
                     SaveDatabase();
+                    if (decision == "approved")
+                    {
+                        Dictionary<string, object> compSnap = CloneDict(comp);
+                        ThreadPool.QueueUserWorkItem(delegate(object st) { SyncCompanyAndJobsToSupabase(compSnap); });
+                    }
                     SendJson(res, 200, Dict("updated", true, "type", "company", "status", decision));
                     return;
                 }
@@ -1474,6 +1501,424 @@ namespace EmpregaMap.Server
                 "lat", coords[0],
                 "lng", coords[1]
             ));
+        }
+
+        // ==================== SUPABASE INTEGRATION ====================
+
+        private static DateTime _lastSupabaseRefreshUtc = DateTime.MinValue;
+        private static bool _supabaseRlsWriteBlocked = false;
+        private static readonly object _supaLock = new object();
+
+        private static string GetSupabaseBaseUrl()
+        {
+            string raw = ResolveEnvSetting("SUPABASE_URL");
+            if (string.IsNullOrEmpty(raw)) return "";
+            string clean = raw.Trim().TrimEnd('/');
+            if (!clean.EndsWith("/rest/v1", StringComparison.OrdinalIgnoreCase))
+            {
+                clean = clean + "/rest/v1";
+            }
+            return clean;
+        }
+
+        private static string GetSupabaseAnonKey()
+        {
+            return ResolveEnvSetting("SUPABASE_ANON_KEY", "SUPABASE_KEY");
+        }
+
+        private static string ToDeterministicUuid(string rawId)
+        {
+            using (MD5 md5 = MD5.Create())
+            {
+                byte[] hash = md5.ComputeHash(Encoding.UTF8.GetBytes("EmpregaMap::" + (rawId ?? "")));
+                hash[6] = (byte)((hash[6] & 0x0F) | 0x40);
+                hash[8] = (byte)((hash[8] & 0x3F) | 0x80);
+                return new Guid(hash).ToString();
+            }
+        }
+
+        private static bool SupabaseHttp(string method, string relativeUrl, string jsonBody, string preferHeader, out int statusCode, out string respBody)
+        {
+            statusCode = 0;
+            respBody = "";
+            string baseUrl = GetSupabaseBaseUrl();
+            string apiKey = GetSupabaseAnonKey();
+            if (string.IsNullOrEmpty(baseUrl) || string.IsNullOrEmpty(apiKey)) return false;
+
+            try
+            {
+                string fullUrl = baseUrl + relativeUrl;
+                using (TimeoutWebClient wc = new TimeoutWebClient(4500))
+                {
+                    wc.Encoding = Encoding.UTF8;
+                    wc.Headers["apikey"] = apiKey;
+                    if (apiKey.StartsWith("eyJ", StringComparison.Ordinal))
+                    {
+                        wc.Headers[HttpRequestHeader.Authorization] = "Bearer " + apiKey;
+                    }
+                    if (!string.IsNullOrEmpty(preferHeader)) wc.Headers["Prefer"] = preferHeader;
+
+                    if (method == "GET")
+                    {
+                        respBody = wc.DownloadString(fullUrl);
+                        statusCode = 200;
+                        return true;
+                    }
+                    else
+                    {
+                        wc.Headers[HttpRequestHeader.ContentType] = "application/json";
+                        respBody = wc.UploadString(fullUrl, method, jsonBody ?? "{}");
+                        statusCode = 200;
+                        return true;
+                    }
+                }
+            }
+            catch (WebException wex)
+            {
+                HttpWebResponse hr = wex.Response as HttpWebResponse;
+                if (hr != null)
+                {
+                    statusCode = (int)hr.StatusCode;
+                    try
+                    {
+                        using (StreamReader sr = new StreamReader(hr.GetResponseStream(), Encoding.UTF8))
+                        {
+                            respBody = sr.ReadToEnd();
+                        }
+                    }
+                    catch { }
+                    if (statusCode == 401 || statusCode == 403 || (respBody != null && respBody.Contains("42501")))
+                    {
+                        _supabaseRlsWriteBlocked = true;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                respBody = ex.Message;
+            }
+            return false;
+        }
+
+        private static void HandleSupabaseStatus(SimpleHttpRequest req, SimpleHttpResponse res)
+        {
+            string baseUrl = GetSupabaseBaseUrl();
+            string apiKey = GetSupabaseAnonKey();
+            bool configured = !string.IsNullOrEmpty(baseUrl) && !string.IsNullOrEmpty(apiKey);
+            if (!configured)
+            {
+                SendJson(res, 200, Dict("configured", false, "connected", false));
+                return;
+            }
+
+            Dictionary<string, object> counts = new Dictionary<string, object>();
+            bool allReadOk = true;
+            string[] tables = new string[] { "empresas", "vagas", "comparacoes_ia", "usuarios_lgpd" };
+            foreach (string t in tables)
+            {
+                int sc; string body;
+                if (SupabaseHttp("GET", "/" + t + "?select=id", null, null, out sc, out body))
+                {
+                    try
+                    {
+                        ArrayList arr = CreateSerializer().Deserialize<ArrayList>(body);
+                        counts[t] = arr != null ? arr.Count : 0;
+                    }
+                    catch
+                    {
+                        counts[t] = 0;
+                    }
+                }
+                else
+                {
+                    allReadOk = false;
+                    counts[t] = -1;
+                }
+            }
+
+            int localCount = 0;
+            lock (_dbLock)
+            {
+                localCount = ListProp(_db, "companies").Count;
+            }
+
+            SendJson(res, 200, Dict(
+                "configured", true,
+                "connected", allReadOk,
+                "tables", counts,
+                "rlsWriteRestricted", _supabaseRlsWriteBlocked,
+                "teresinaLocalCompanies", localCount
+            ));
+        }
+
+        private static void SyncSupabaseOnStartup()
+        {
+            if (string.IsNullOrEmpty(GetSupabaseBaseUrl()) || string.IsNullOrEmpty(GetSupabaseAnonKey())) return;
+            try
+            {
+                RefreshCompaniesFromSupabaseIfStale(true);
+
+                // Se empresas no Supabase estiver vazia, tenta popular com as empresas de Teresina (respeitando RLS)
+                int sc; string body;
+                if (SupabaseHttp("GET", "/empresas?select=id&limit=1", null, null, out sc, out body))
+                {
+                    ArrayList existing = CreateSerializer().Deserialize<ArrayList>(body);
+                    if (existing != null && existing.Count == 0)
+                    {
+                        ArrayList toSeed = new ArrayList();
+                        lock (_dbLock)
+                        {
+                            foreach (object o in ListProp(_db, "companies"))
+                            {
+                                Dictionary<string, object> c = o as Dictionary<string, object>;
+                                if (c != null && Str(c, "moderationStatus") == "approved") toSeed.Add(CloneDict(c));
+                            }
+                        }
+                        foreach (object o in toSeed)
+                        {
+                            if (_supabaseRlsWriteBlocked) break;
+                            SyncCompanyAndJobsToSupabase(o as Dictionary<string, object>);
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RefreshCompaniesFromSupabaseIfStale(bool force = false)
+        {
+            if (string.IsNullOrEmpty(GetSupabaseBaseUrl()) || string.IsNullOrEmpty(GetSupabaseAnonKey())) return;
+            lock (_supaLock)
+            {
+                if (!force && (DateTime.UtcNow - _lastSupabaseRefreshUtc).TotalSeconds < 30) return;
+                _lastSupabaseRefreshUtc = DateTime.UtcNow;
+            }
+
+            int scEmp; string bodyEmp;
+            if (!SupabaseHttp("GET", "/empresas?select=*", null, null, out scEmp, out bodyEmp)) return;
+
+            ArrayList remoteEmp = null;
+            try { remoteEmp = CreateSerializer().Deserialize<ArrayList>(bodyEmp); } catch { }
+            if (remoteEmp == null || remoteEmp.Count == 0) return;
+
+            Dictionary<string, ArrayList> vagasByEmpresa = new Dictionary<string, ArrayList>();
+            int scVag; string bodyVag;
+            if (SupabaseHttp("GET", "/vagas?select=*", null, null, out scVag, out bodyVag))
+            {
+                try
+                {
+                    ArrayList remoteVag = CreateSerializer().Deserialize<ArrayList>(bodyVag);
+                    if (remoteVag != null)
+                    {
+                        foreach (object vo in remoteVag)
+                        {
+                            Dictionary<string, object> v = vo as Dictionary<string, object>;
+                            if (v == null) continue;
+                            string eid = Str(v, "empresa_id");
+                            if (!vagasByEmpresa.ContainsKey(eid)) vagasByEmpresa[eid] = new ArrayList();
+                            vagasByEmpresa[eid].Add(v);
+                        }
+                    }
+                }
+                catch { }
+            }
+
+            lock (_dbLock)
+            {
+                ArrayList localComps = ListProp(_db, "companies");
+                bool changed = false;
+
+                foreach (object eo in remoteEmp)
+                {
+                    Dictionary<string, object> re = eo as Dictionary<string, object>;
+                    if (re == null) continue;
+                    string rid = Str(re, "id");
+                    string rname = Str(re, "nome");
+                    if (string.IsNullOrEmpty(rname)) continue;
+
+                    Dictionary<string, object> matched = null;
+                    foreach (object lo in localComps)
+                    {
+                        Dictionary<string, object> lc = lo as Dictionary<string, object>;
+                        if (lc == null) continue;
+                        if (Str(lc, "id") == rid || ToDeterministicUuid(Str(lc, "id")) == rid ||
+                            string.Equals(Str(lc, "name"), rname, StringComparison.OrdinalIgnoreCase))
+                        {
+                            matched = lc;
+                            break;
+                        }
+                    }
+
+                    double sal = Num(re, "salario_mensal", 2500);
+                    double hr = Num(re, "valor_hora", Math.Round(sal / (44 * 4.33), 2));
+                    string tier = hr >= 18.0 ? "high" : (hr >= 11.5 ? "medium" : "low");
+
+                    ArrayList remoteRoles = new ArrayList();
+                    int openCount = 0;
+                    if (vagasByEmpresa.ContainsKey(rid))
+                    {
+                        foreach (object vo in vagasByEmpresa[rid])
+                        {
+                            Dictionary<string, object> v = vo as Dictionary<string, object>;
+                            bool aberta = Bool(v, "aberta", true);
+                            int qtd = (int)Num(v, "quantidade_vagas", 1);
+                            if (aberta) openCount += Math.Max(1, qtd);
+                            remoteRoles.Add(Dict(
+                                "title", Str(v, "titulo"),
+                                "department", Str(re, "setor"),
+                                "vacancies", Math.Max(1, qtd),
+                                "salaryGross", sal,
+                                "hourlyRate", hr,
+                                "schedule", string.IsNullOrEmpty(Str(re, "escala")) ? "5x2" : Str(re, "escala"),
+                                "weeklyHours", 44
+                            ));
+                        }
+                    }
+
+                    if (matched == null)
+                    {
+                        Dictionary<string, object> ben = Dict("va", true, "vaAmount", 450, "healthPlan", true, "healthDetail", "Plano Corporativo", "vt", true, "vtDetail", "Vale-Transporte", "homeOffice", false, "homeOfficeDetail", "Presencial");
+                        if (re.ContainsKey("beneficios") && re["beneficios"] is Dictionary<string, object>)
+                        {
+                            ben = (Dictionary<string, object>)re["beneficios"];
+                        }
+                        Dictionary<string, object> nc = Dict(
+                            "id", string.IsNullOrEmpty(rid) ? ("supa-" + Guid.NewGuid().ToString("N").Substring(0, 8)) : rid,
+                            "name", rname,
+                            "cnpj", "",
+                            "sector", string.IsNullOrEmpty(Str(re, "setor")) ? "Serviços" : Str(re, "setor"),
+                            "logoText", MakeInitials(rname),
+                            "logoColor", "#0F4C81",
+                            "neighborhood", string.IsNullOrEmpty(Str(re, "bairro")) ? "Centro" : Str(re, "bairro"),
+                            "address", Str(re, "bairro") + ", " + (string.IsNullOrEmpty(Str(re, "cidade")) ? "Teresina" : Str(re, "cidade")),
+                            "cep", "64000-000",
+                            "city", string.IsNullOrEmpty(Str(re, "cidade")) ? "Teresina" : Str(re, "cidade"),
+                            "state", "PI",
+                            "lat", Num(re, "latitude", -5.0892),
+                            "lng", Num(re, "longitude", -42.8016),
+                            "hasOpenJobs", openCount > 0 || remoteRoles.Count > 0,
+                            "openRolesCount", Math.Max(openCount, remoteRoles.Count),
+                            "openRoles", remoteRoles,
+                            "salaryGross", sal,
+                            "hourlyRate", hr,
+                            "profitabilityTier", tier,
+                            "verificationSeal", "rh_confirmed",
+                            "schedule", string.IsNullOrEmpty(Str(re, "escala")) ? "5x2" : Str(re, "escala"),
+                            "weeklyHours", 44,
+                            "nightShiftBonus", false,
+                            "nightShiftDetail", "",
+                            "hazardPay", false,
+                            "hazardDetail", "",
+                            "benefits", ben,
+                            "culture", Dict("leadership", 4.2, "structure", 4.2, "pace", "Equilibrado", "summary", "Unidade sincronizada via Supabase."),
+                            "busLines", new ArrayList(new object[] { "04 - Circular", "501 - Centro" }),
+                            "whatsappRh", "",
+                            "hrEmail", "",
+                            "moderationStatus", "approved",
+                            "moderationLabel", "Publicado Oficialmente",
+                            "createdAt", DateTime.UtcNow.ToString("o")
+                        );
+                        localComps.Add(nc);
+                        changed = true;
+                    }
+                    else if (remoteRoles.Count > 0)
+                    {
+                        matched["openRoles"] = remoteRoles;
+                        matched["openRolesCount"] = openCount;
+                        matched["hasOpenJobs"] = openCount > 0;
+                        changed = true;
+                    }
+                }
+
+                if (changed) SaveDatabase();
+            }
+        }
+
+        private static void SyncCompanyAndJobsToSupabase(Dictionary<string, object> comp)
+        {
+            if (comp == null || string.IsNullOrEmpty(GetSupabaseBaseUrl()) || string.IsNullOrEmpty(GetSupabaseAnonKey())) return;
+            string compUuid = ToDeterministicUuid(Str(comp, "id"));
+            Dictionary<string, object> empRow = Dict(
+                "id", compUuid,
+                "nome", Str(comp, "name"),
+                "setor", Str(comp, "sector"),
+                "bairro", Str(comp, "neighborhood"),
+                "cidade", string.IsNullOrEmpty(Str(comp, "city")) ? "Teresina" : Str(comp, "city"),
+                "latitude", Num(comp, "lat", -5.0892),
+                "longitude", Num(comp, "lng", -42.8016),
+                "salario_mensal", Num(comp, "salaryGross", 0),
+                "valor_hora", Num(comp, "hourlyRate", 0),
+                "escala", Str(comp, "schedule"),
+                "beneficios", comp.ContainsKey("benefits") ? comp["benefits"] : new Dictionary<string, object>()
+            );
+
+            int sc; string body;
+            string payload = CreateSerializer().Serialize(empRow);
+            if (SupabaseHttp("POST", "/empresas", payload, "resolution=merge-duplicates,return=representation", out sc, out body))
+            {
+                ArrayList roles = ListProp(comp, "openRoles");
+                int idx = 0;
+                foreach (object ro in roles)
+                {
+                    Dictionary<string, object> r = ro as Dictionary<string, object>;
+                    if (r == null) continue;
+                    idx++;
+                    Dictionary<string, object> vagRow = Dict(
+                        "id", ToDeterministicUuid(Str(comp, "id") + "::role::" + idx),
+                        "empresa_id", compUuid,
+                        "titulo", Str(r, "title"),
+                        "aberta", Bool(comp, "hasOpenJobs", true),
+                        "quantidade_vagas", (int)Num(r, "vacancies", 1)
+                    );
+                    int vsc; string vb;
+                    SupabaseHttp("POST", "/vagas", CreateSerializer().Serialize(vagRow), "resolution=merge-duplicates", out vsc, out vb);
+                }
+            }
+        }
+
+        private static void SyncUserToSupabase(Dictionary<string, object> u)
+        {
+            if (u == null || string.IsNullOrEmpty(GetSupabaseBaseUrl()) || string.IsNullOrEmpty(GetSupabaseAnonKey())) return;
+            Dictionary<string, object> row = Dict(
+                "id", ToDeterministicUuid(Str(u, "id")),
+                "email", Str(u, "email"),
+                "nome", string.IsNullOrEmpty(Str(u, "socialName")) ? Str(u, "fullName") : Str(u, "socialName"),
+                "atualizado_em", DateTime.UtcNow.ToString("o")
+            );
+            int sc; string body;
+            SupabaseHttp("POST", "/usuarios_lgpd", CreateSerializer().Serialize(row), "resolution=merge-duplicates", out sc, out body);
+        }
+
+        private static void DeleteUserFromSupabase(string uid, string email)
+        {
+            if (string.IsNullOrEmpty(GetSupabaseBaseUrl()) || string.IsNullOrEmpty(GetSupabaseAnonKey())) return;
+            int sc; string body;
+            if (!string.IsNullOrEmpty(email))
+            {
+                SupabaseHttp("DELETE", "/usuarios_lgpd?email=eq." + Uri.EscapeDataString(email), null, null, out sc, out body);
+            }
+            if (!string.IsNullOrEmpty(uid))
+            {
+                SupabaseHttp("DELETE", "/usuarios_lgpd?id=eq." + Uri.EscapeDataString(ToDeterministicUuid(uid)), null, null, out sc, out body);
+            }
+        }
+
+        private static void SaveComparisonToSupabase(ArrayList companyIds, Dictionary<string, object> compareResult)
+        {
+            if (string.IsNullOrEmpty(GetSupabaseBaseUrl()) || string.IsNullOrEmpty(GetSupabaseAnonKey())) return;
+            ArrayList uuidOrIds = new ArrayList();
+            foreach (object idObj in companyIds)
+            {
+                uuidOrIds.Add(Convert.ToString(idObj));
+            }
+            Dictionary<string, object> row = Dict(
+                "id", Guid.NewGuid().ToString(),
+                "empresa_ids", uuidOrIds,
+                "resultado", compareResult,
+                "criado_em", DateTime.UtcNow.ToString("o")
+            );
+            int sc; string body;
+            SupabaseHttp("POST", "/comparacoes_ia", CreateSerializer().Serialize(row), "return=minimal", out sc, out body);
         }
 
         // ==================== GEMINI AI INTEGRATIONS ====================
@@ -1799,13 +2244,20 @@ namespace EmpregaMap.Server
                 aiText = BuildLocalComparisonVerdict(metrics, bestMetric);
             }
 
-            SendJson(res, 200, Dict(
+            Dictionary<string, object> compareResult = Dict(
                 "provider", provider,
                 "winnerCompanyId", bestMetric != null ? Str(bestMetric, "companyId") : "",
                 "winnerName", bestMetric != null ? Str(bestMetric, "name") : "",
                 "metrics", metrics,
                 "analysis", aiText
-            ));
+            );
+
+            ThreadPool.QueueUserWorkItem(delegate(object st)
+            {
+                SaveComparisonToSupabase(ids, compareResult);
+            });
+
+            SendJson(res, 200, compareResult);
         }
 
         private static void HandleAiAuditEndpoint(SimpleHttpRequest req, SimpleHttpResponse res)
@@ -1877,7 +2329,7 @@ namespace EmpregaMap.Server
                 try
                 {
                     string url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent?key=" + Uri.EscapeDataString(apiKey.Trim());
-                    using (TimeoutWebClient wc = new TimeoutWebClient(5500))
+                    using (TimeoutWebClient wc = new TimeoutWebClient(3800))
                     {
                         wc.Encoding = Encoding.UTF8;
                         wc.Headers[HttpRequestHeader.ContentType] = "application/json";

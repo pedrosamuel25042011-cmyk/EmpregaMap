@@ -1,5 +1,6 @@
 import { apiFetch, getToken, setToken, lookupCepAndCoords } from './api.js';
 import { TERESINA_CENTER, haversineKm, estimateCommute, formatMoney, maskCep, escapeHtml, isInPiauiRegion } from './geo.js';
+import { TERESINA_FALLBACK_COMPANIES } from './seed-teresina.js';
 import { initMap, setMapTheme, invalidateMapSize, centerMapOn, updateResidenceMarker, renderCompanyMarkers } from './map.js';
 import {
   openAuthModal,
@@ -373,8 +374,13 @@ async function setBaseLocation(loc, isGps = false) {
 }
 
 async function reloadCompanies() {
-  const data = await apiFetch('/api/companies');
-  state.companies = data.companies || [];
+  try {
+    const data = await apiFetch('/api/companies');
+    const list = Array.isArray(data && data.companies) ? data.companies : [];
+    state.companies = list.length > 0 ? list : TERESINA_FALLBACK_COMPANIES.map((c) => Object.assign({}, c));
+  } catch {
+    state.companies = TERESINA_FALLBACK_COMPANIES.map((c) => Object.assign({}, c));
+  }
   computeDistancesAndFilter();
 }
 

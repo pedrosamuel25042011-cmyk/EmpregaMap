@@ -59,7 +59,13 @@ try {
     Write-Host "CEP resolved:" $cep.cep $cep.neighborhood $cep.city
 
     $pubCfg = Invoke-RestMethod -Uri "$base/api/config/public"
+    $pubRaw = ($pubCfg | ConvertTo-Json -Compress)
+    if ($pubRaw -match 'supabase|AQ\.Ab8') { throw "Chave privada exposta em /api/config/public!" }
     Write-Host "Public config -> Gemini:" $pubCfg.geminiConfigured "Carto:" $pubCfg.cartoConfigured "GoogleValid:" $pubCfg.googleClientValid
+
+    $supa = Invoke-RestMethod -Uri "$base/api/supabase/status"
+    Write-Host "Supabase connected:" $supa.connected "empresas:" $supa.tables.empresas "vagas:" $supa.tables.vagas "comparacoes_ia:" $supa.tables.comparacoes_ia "usuarios_lgpd:" $supa.tables.usuarios_lgpd "localTeresina:" $supa.teresinaLocalCompanies
+    if (-not $supa.connected) { throw "Falha na leitura das tabelas Supabase" }
 
     $tile13 = Invoke-WebRequest -Uri "$base/api/map/tile/light/13/3122/4212.png" -UseBasicParsing
     $tile18 = Invoke-WebRequest -Uri "$base/api/map/tile/light/18/99911/134793.png" -UseBasicParsing

@@ -1,0 +1,9 @@
+{
+  "name": "empregamap",
+  "version": "1.0.0",
+  "private": true,
+  "description": "EmpregaMap - Mapeamento geografico de empregos com transparencia salarial e LGPD",
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}

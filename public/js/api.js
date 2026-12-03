@@ -77,14 +77,19 @@ export async function lookupCepAndCoords(rawCep) {
     // Fallback via backend
   }
 
-  const geo = await apiFetch(`/api/geocode/cep?cep=${digits}`);
+  let geo = {};
+  try {
+    geo = await apiFetch(`/api/geocode/cep?cep=${digits}`);
+  } catch {
+    geo = { lat: -5.0892, lng: -42.8016 };
+  }
   return {
     cep: geo.cep || `${digits.slice(0, 5)}-${digits.slice(5)}`,
     street: (via && via.logradouro) || geo.street || '',
     neighborhood: (via && via.bairro) || geo.neighborhood || '',
     city: (via && via.localidade) || geo.city || 'Teresina',
     state: (via && via.uf) || geo.state || 'PI',
-    lat: geo.lat,
-    lng: geo.lng
+    lat: geo.lat ?? -5.0892,
+    lng: geo.lng ?? -42.8016
   };
 }
